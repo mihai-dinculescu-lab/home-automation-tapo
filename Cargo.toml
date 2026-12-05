@@ -7,7 +7,7 @@ license = "MIT"
 [dependencies]
 actix = "0.13"
 actix-rt = "2.16"
-actix-web = { version = "4.19", default-features = false }
+actix-web = { version = "4.21", default-features = false }
 anyhow = "1.0"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
