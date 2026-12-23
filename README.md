@@ -166,8 +166,15 @@ heaters:
 - A failed attempt is recorded on its span, `DimplexActor::ensure_manual`, and made again on the next tick that
   switches the plug on. An attempt is given 45 seconds. The heater accepts one connection at a time, so an attempt
   fails while the Remo app holds it.
+- The heater can drop the host's bond, after which every attempt fails over Bluetooth: the link comes up and is lost
+  as soon as it is encrypted. Once three attempts in a row have failed that way, the next one removes the host's
+  bond first and pairs afresh, and does so again after every three more. An attempt that fails any other way, such
+  as a heater that is not found, does not count.
 - The follow-up never delays or changes the switching of the plug, which stays the only way the thermostat stops the
-  heater, and its outcome is not part of the published [decision](#decisions).
+  heater. It does decide the heater's `outcome` in the published [decision](#decisions): a heater whose plug was
+  switched on is `switched` only once it is confirmed in Manual, and `failed` otherwise, since a heater that has
+  power and does not heat is not on. The tick waits for the attempt before it publishes, so such a decision goes out
+  up to about 50 seconds after its `decided_at`; one that the next tick overtakes is not published, as for any tick.
 - A plug cut by anything but the thermostat, such as a mains blip or a switch by hand, leaves the heater in Standby
   until the confirmation runs out, three times `interval_s` after it was made, and the next tick that switches the
   plug on reads the heater again; a re-read that fails is made again on the tick after. The same re-read puts back a
@@ -183,7 +190,8 @@ off the bus, to run without that profile, as `kubernetes/deployment.yaml` does.
 
 ### Decisions
 
-Every tick publishes its decision on `heating.decisions_publish_topic` once it has switched the heaters, one message per
+Every tick publishes its decision on `heating.decisions_publish_topic` once it has switched the heaters and heard
+from their [follow-ups](#heater-follow-up), one message per
 tick for every thermostat, told apart by `thermostat_name`. This is not optional: the stream is what an alert on a
 stopped thermostat or an undeliverable command is built on.
 
@@ -209,7 +217,9 @@ stopped thermostat or an undeliverable command is built on.
   queried, which is the reason `presence_error`. From a T100 it means motion, not necessarily a person.
 - `temperature` and `reading_age_s` are `null` when there is no reading for `sensor.location`.
 - `heaters` lists every heater in the order of the settings with the `outcome` of its switch: `switched`, `failed`, or
-  `shutting_down` when the service was stopping and the command was not sent.
+  `shutting_down` when the service was stopping and the command was not sent. A heater with a
+  [follow-up](#heater-follow-up) that was switched on is also `failed` when the follow-up could not confirm it, so
+  `switched` under the command `on` means that the heater is on, not only its plug.
 
 A tick cancelled by the next one publishes nothing, so a gap of more than one `interval_s` between two messages of the
 same thermostat means its ticks are not completing. The messages are not retained, and while the broker is
@@ -225,7 +235,9 @@ fully met yet and are marked as such.
    anything, and a reading only ever brings it forward. The tick loop never waits on the work it starts, and each
    tick cancels the previous one if it is still running, so a slow presence source or plug can neither block the next
    evaluation nor switch the heaters on older inputs. Every request to a device times out after 10 seconds, so even a
-   tick that has to log in to a slow plug again ends within about a minute.
+   tick that has to log in to a slow plug again ends within about a minute. Hearing from a
+   [follow-up](#heater-follow-up) can hold the decision back for some 50 seconds more, once the plugs have been
+   switched.
 2. **A stuck process is replaced within about a minute.** `/health-check` round-trips a probe to the coordinator actor
    on the thread every actor runs on, so a blocked thread or a stopped coordinator fails the Kubernetes liveness probe,
    which restarts the pod. A thermostat actor that has died is recreated by the coordinator within 60 seconds.

@@ -79,6 +79,15 @@ impl std::error::Error for Error {
     }
 }
 
+impl Error {
+    /// Whether BlueZ failed a request, as opposed to the heater not being found or not doing as
+    /// it was told. A bond the heater no longer accepts fails this way, attempt after attempt:
+    /// the link comes up and is lost as soon as it is encrypted.
+    pub fn over_bluetooth(&self) -> bool {
+        matches!(self, Self::Bluetooth(_))
+    }
+}
+
 impl From<bluer::Error> for Error {
     fn from(e: bluer::Error) -> Self {
         Self::Bluetooth(e)
@@ -92,8 +101,16 @@ impl From<bluer::Error> for Error {
 /// The link is let go of however the attempt ends, since the heater takes one connection at a
 /// time and the Remo app needs it too. An attempt that is dropped half way leaves it to BlueZ.
 ///
+/// With `forget_bond` the host's bond with the heater is removed first, so that it pairs afresh:
+/// the caller asks for it once the attempts keep failing over Bluetooth, since a heater that has
+/// dropped the bond fails every one of them until then.
+///
 /// The deadline covers everything but that disconnect, which has a short bound of its own.
-pub async fn ensure_manual(bluetooth_address: &str, temperature: u8) -> Result<Outcome, Error> {
+pub async fn ensure_manual(
+    bluetooth_address: &str,
+    temperature: u8,
+    forget_bond: bool,
+) -> Result<Outcome, Error> {
     let address: Address = bluetooth_address.parse().map_err(Error::InvalidAddress)?;
 
     let deadline = Instant::now() + DEADLINE;
@@ -115,6 +132,12 @@ pub async fn ensure_manual(bluetooth_address: &str, temperature: u8) -> Result<O
     let device = adapter.device(address)?;
 
     let result = async {
+        if forget_bond {
+            timeout_at(deadline, remove_bond(&adapter, &device))
+                .await
+                .map_err(|_| Error::Timeout)??;
+        }
+
         timeout_at(deadline, discover_if_unknown(&adapter, address))
             .await
             .map_err(|_| Error::NotFound)??;
@@ -154,6 +177,20 @@ fn passkey_agent(address: Address) -> Agent {
         })),
         ..Default::default()
     }
+}
+
+/// Removes the host's bond with the heater, if it has one, and with it all BlueZ knows of the
+/// heater, so that it is discovered and paired with again.
+async fn remove_bond(adapter: &Adapter, device: &Device) -> Result<(), Error> {
+    let address = device.address();
+
+    // BlueZ has nothing to ask about a device it does not know.
+    if adapter.device_addresses().await?.contains(&address) && device.is_paired().await? {
+        warn!("Removing the host's bond with the heater, to pair afresh");
+        adapter.remove_device(address).await?;
+    }
+
+    Ok(())
 }
 
 /// Makes the heater known to BlueZ. One it has bonded with is known for good; any other has to

@@ -135,8 +135,8 @@ impl From<(Device, DeviceUsageEnergyMonitoringResult)> for MqttMessagePayload {
     }
 }
 
-/// A thermostat's decision, sent once its tick has switched the heaters. A tick cancelled by the
-/// next one sends none.
+/// A thermostat's decision, sent once its tick has switched the heaters and heard from their
+/// follow-ups. A tick cancelled by the next one sends none.
 #[derive(Debug, Message)]
 #[rtype(result = "()")]
 pub struct ThermostatDecisionMessage {
@@ -151,9 +151,10 @@ pub struct ThermostatDecisionMessage {
 
 /// Sent by a thermostat to the follow-up actor of a heater whose plug its tick switched on, on
 /// every such tick and not only the first. The actor puts the heater in the state it does not
-/// start in by itself.
+/// start in by itself, and answers whether the heater is known to be in it, once the attempt
+/// this starts or finds running has ended.
 #[derive(Debug, Message)]
-#[rtype(result = "()")]
+#[rtype(result = "bool")]
 pub struct HeaterPoweredOnMessage {
     pub span_context: opentelemetry::Context,
 }

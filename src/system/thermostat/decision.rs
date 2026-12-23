@@ -72,11 +72,15 @@ impl Evaluation {
     }
 }
 
-/// How switching a heater to the tick's command ended.
+/// How switching a heater to the tick's command ended, its follow-up included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SwitchOutcome {
+    /// The plug was switched and, for a heater with a follow-up that was switched on, the
+    /// follow-up confirmed the heater in the state it heats in.
     Switched,
+    /// The plug could not be switched, or it was switched on and the heater's follow-up could
+    /// not confirm it: a heater that has power and does not heat is not on.
     Failed,
     /// The service was stopping, so the command was not sent.
     ShuttingDown,

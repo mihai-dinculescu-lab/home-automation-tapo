@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use actix::prelude::Request;
 use actix::{
     Actor, ActorContext, ActorFutureExt, Addr, AsyncContext, Context, Handler, Recipient,
     SpawnHandle, WrapFuture,
@@ -41,8 +42,9 @@ pub struct ThermostatActor {
     /// The latest reading for `sensor.location`. `None` until the first one arrives, since the
     /// readings are not retained.
     reading: Option<SensorReading>,
-    /// The tick's work in flight, if any: the evaluation and the switch that follows it. The
-    /// next tick cancels it, so that a slow one cannot hold the thermostat for several intervals.
+    /// The tick's work in flight, if any: the evaluation, the switch that follows it and the
+    /// wait for the follow-ups. The next tick cancels it, so that a slow one cannot hold the
+    /// thermostat for several intervals.
     /// A switch already sent to a heater's session still completes, but the next tick's command
     /// queues behind it, so the newest command still lands last.
     in_flight: Option<SpawnHandle>,
@@ -126,10 +128,11 @@ impl ThermostatActor {
         self.schedule_tick(ctx, Duration::from_secs(self.config.interval_s), None);
 
         let switch_span = span.clone();
+        let follow_up_span = span.clone();
         let publish_span = span.clone();
 
-        // Both futures are polled outside the tick's span, and their own spans are only created
-        // on the first poll, so each is instrumented with the tick's span to be traced under it.
+        // Each future is polled outside the tick's span, and its own span is only created on
+        // the first poll, so each is instrumented with the tick's span to be traced under it.
         let fut = Self::evaluate(
             self.reading.clone(),
             self.tapo.clone(),
@@ -159,13 +162,31 @@ impl ThermostatActor {
                 .instrument(switch_span)
                 .into_actor(act)
         })
+        .then(move |(evaluation, heaters), act, _| {
+            let follow_ups = if evaluation.decision.command == HeaterCommand::On {
+                follow_up_span.in_scope(|| act.notify_heaters_powered_on(&heaters))
+            } else {
+                Vec::new()
+            };
+
+            // Waited for before the decision is published, so that it says whether each heater
+            // is on rather than whether its plug is.
+            async move {
+                let heaters = if follow_ups.is_empty() {
+                    heaters
+                } else {
+                    Self::confirm_follow_ups(heaters, follow_ups).await
+                };
+
+                (evaluation, heaters)
+            }
+            .instrument(follow_up_span)
+            .into_actor(act)
+        })
         .map(move |(evaluation, heaters), act, _| {
             act.in_flight = None;
 
             let _enter = publish_span.enter();
-            if evaluation.decision.command == HeaterCommand::On {
-                act.notify_heaters_powered_on(&heaters);
-            }
             act.publish_decision(evaluation, heaters);
         });
 
@@ -192,10 +213,16 @@ impl ThermostatActor {
     /// nothing is said of it.
     ///
     /// The follow-up runs in an actor of its own, which this thermostat starts on the first
-    /// switch on and starts again if it has died. It only begins here, outside the work a tick
-    /// can cancel, so a slow one is neither cut short by the next tick nor holds it up, and it
-    /// never delays the switching of a plug.
-    fn notify_heaters_powered_on(&mut self, heaters: &[HeaterSwitch]) {
+    /// switch on and starts again if it has died. Its attempt runs there, outside the work a
+    /// tick can cancel, so a slow one is neither cut short by the next tick nor holds it up,
+    /// and it never delays the switching of a plug.
+    ///
+    /// Returns each follow-up's answer to come, by the heater's place in `heaters`: whether the
+    /// heater is confirmed in the state it heats in.
+    fn notify_heaters_powered_on(
+        &mut self,
+        heaters: &[HeaterSwitch],
+    ) -> Vec<(usize, Request<DimplexActor, HeaterPoweredOnMessage>)> {
         // A heater confirmed in Manual is read again after this long with its plug on, so that
         // one whose power was cut by anything but this thermostat is not left in Standby.
         let confirmation_max_age = Duration::from_secs(
@@ -203,6 +230,8 @@ impl ThermostatActor {
                 .interval_s
                 .saturating_mul(FOLLOW_UP_CONFIRMATION_INTERVALS),
         );
+
+        let mut follow_ups = Vec::new();
 
         // `heaters` is in the order of the settings.
         let switches = self.config.heaters.iter().zip(heaters).enumerate();
@@ -249,14 +278,43 @@ impl ThermostatActor {
                 span_context: tracing::Span::current().context(),
             };
 
-            if let Err(e) = follow_up_actor_addr.try_send(message) {
-                record_error!(&e);
-            }
+            follow_ups.push((index, follow_up_actor_addr.send(message)));
         }
+
+        follow_ups
     }
 
-    /// Sends the tick's decision to be published, once the heaters have been switched, so that
-    /// it carries how each switch ended.
+    /// Waits for the follow-ups to answer and marks as failed every heater whose follow-up did
+    /// not confirm it: its plug is on, but it is not known to heat. A follow-up that could not
+    /// be asked is recorded here; one that failed has recorded why itself.
+    #[instrument(name = "ThermostatActor::confirm_follow_ups", skip_all)]
+    async fn confirm_follow_ups(
+        mut heaters: Vec<HeaterSwitch>,
+        follow_ups: Vec<(usize, Request<DimplexActor, HeaterPoweredOnMessage>)>,
+    ) -> Vec<HeaterSwitch> {
+        let answers = join_all(
+            follow_ups
+                .into_iter()
+                .map(|(index, follow_up)| async move { (index, follow_up.await) }),
+        )
+        .await;
+
+        for (index, answer) in answers {
+            let confirmed = answer.unwrap_or_else(|e| {
+                record_error!(&e);
+                false
+            });
+
+            if !confirmed {
+                heaters[index].outcome = SwitchOutcome::Failed;
+            }
+        }
+
+        heaters
+    }
+
+    /// Sends the tick's decision to be published, once the heaters have been switched and their
+    /// follow-ups have answered, so that it carries how each switch ended.
     fn publish_decision(&self, evaluation: Evaluation, heaters: Vec<HeaterSwitch>) {
         let result = self.decision_recipient.try_send(ThermostatDecisionMessage {
             span_context: tracing::Span::current().context(),
