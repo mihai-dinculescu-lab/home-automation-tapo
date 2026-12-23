@@ -1,10 +1,10 @@
 # Caching stage
-FROM lukemathwalker/cargo-chef:latest-rust-1.99 AS planner
+FROM lukemathwalker/cargo-chef:latest-rust-1.100 AS planner
 WORKDIR /app
 COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
-FROM lukemathwalker/cargo-chef:latest-rust-1.99 AS cacher
+FROM lukemathwalker/cargo-chef:latest-rust-1.100 AS cacher
 
 RUN apt-get update && \
     apt-get -y upgrade && \
@@ -16,7 +16,7 @@ COPY --from=planner /app/recipe.json recipe.json
 RUN cargo chef cook --release --recipe-path recipe.json
 
 # Builder stage
-FROM rust:1.99 AS builder
+FROM rust:1.100 AS builder
 
 # libdbus is what the heater follow-up talks to the host's BlueZ through.
 RUN apt-get update && \
